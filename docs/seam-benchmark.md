@@ -84,3 +84,74 @@ mean, P50, P95 and minimum latency use successful attempts only. Missing body
 timing is excluded from execution and seam statistics. With no successes,
 statistics are explicitly unavailable. Failed and timed-out summary counts are
 separate categories.
+
+## Sustained communication stress test
+
+`seam_stress_bench.py` measures the raw Zenoh request-response path through the
+brain, network and Raspberry Pi 5 software body. Use `seam_bench.py` for per-call
+latency with session setup. The stress test opens one session per trial, verifies
+the remote `mock_arm` via `lease_status`, and uses its body ID for every `stop {}`
+request. Setup, warm-up (at up to 10 requests/s) and the warm-up drain are excluded
+from measured latency and throughput.
+
+Use the same OpenPAVE checkout, Python version where practical, and
+`requirements-seam.txt` on all three hosts. Start the mock body on the Pi.
+
+```sh
+SEAM_TRANSPORT=raw_zenoh ROBOT_ADAPTER=mock_arm \
+  ZENOH_LISTEN=tcp/0.0.0.0:7447 python3 scripts/seam_cli.py serve
+```
+
+Confirm `adapter=mock_arm` in the body log. Keep only this body reachable on the
+test Zenoh network and stop competing request publishers. The client uses the
+specified TCP endpoint and aborts if it observes multiple body IDs during its
+bounded verification window. Verification covers the bodies that reply during
+that window. The body ID changes when the server restarts.
+
+On DGX Spark, substitute the Pi's IP and start at 1 request/s.
+
+```sh
+PI5_IP='<RPI_IP>'
+ZENOH_CONNECT="tcp/${PI5_IP}:7447" python3 scripts/seam_stress_bench.py \
+  --rate 1 --max-in-flight 1 --warmup-seconds 5 --duration-seconds 15 \
+  --timeout-seconds 1 --brain-platform "DGX Spark" --body-platform "Raspberry Pi 5" \
+  --output benchmark-results/dgx-stress-r1-trial01.csv
+head -n 6 benchmark-results/dgx-stress-r1-trial01.csv
+```
+
+On Orion O6, use the same command after the Spark pilot finishes. Set
+`--brain-platform "Radxa Orion O6"` and use
+`--output benchmark-results/orion-stress-r1-trial01.csv`. Compare the pilots
+before moving to 10, 25, 50 and 100 requests/s. These are candidate rates.
+Advance only while both hosts sustain the offered rate without recurring
+timeouts, rising tail latency or Pi resource pressure. Compare in-flight caps
+of 1, 4 and 8 at the same offered rate. Use comparable wired links and repeat
+trials in alternating host order against the same body process and log sink.
+
+Each trial requires a new CSV filename. Rows represent scheduled measurement
+slots and can be sorted by `seq`, since replies can complete out of order.
+`skipped_scheduler` means the send missed its slot and
+`skipped_concurrency` means the outstanding limit was full. The sender resumes
+at the next eligible slot. Save the console summary with the CSV for setup time, outcomes,
+peak in-flight and diagnostic reply counts. The summary reports achieved
+attempt and publish rates separately. A publish that returned can still lack
+a body reply. Successful throughput uses replies received during the active
+measurement window. Success rate divides completed requests (including the
+drain) by publish attempts (including failures and timeouts). Mean and
+P50/P95/P99 use successful round trips only. The CSV includes scheduler lag
+and publish duration for diagnosing client-side delays.
+
+Press Ctrl+C on the brain to stop scheduling and drain outstanding requests
+through their deadlines. The default is to abort after three consecutive
+timeouts (`--abort-timeouts`) or a local publish error. A separate watchdog
+can terminate a stalled SDK worker, in which case only flushed CSV rows are
+retained. Each scheduled request gets a single attempt. A request the Pi
+already received can continue after a client timeout. When both trials finish, Ctrl+C on the
+Pi ends the body service.
+
+Round-trip latency includes Zenoh, network transit, serialized body dispatch
+and the mock adapter's per-action logging. Measuring isolated network
+latency, GPU speed, inference or physical robot performance requires separate
+experiments. Duplicate and late classifications use a bounded history and
+count only replies seen while the subscriber is open. Locating the cause of
+a timeout requires separate client, transport or body diagnostics.
