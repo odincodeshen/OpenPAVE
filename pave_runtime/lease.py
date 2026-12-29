@@ -49,6 +49,7 @@ RELEASING_ACTIONS = frozenset({"stop", "estop"})
 # The lease-layer verb that extends a running lease. Handled by ``guarded_dispatch`` before any adapter,
 # so it is not (and must not be) an adapter capability. An old body answers it ``unsupported``.
 RENEW_ACTION = "renew"
+PREEMPTED = "preempted"  # state status: a stop ran while/before this motion could take effect; it did NOT run
 LEASE_LOST = "lease_lost"  # state status: the lease named by a renewal is not running (nothing was done)
 
 DEFAULT_TTL_S = 5.0
@@ -154,6 +155,17 @@ class BodyLease:
         with self._state_lock:
             return self._stop_epoch
 
+    def arm_if_epoch(self, epoch: int, action: str, params: dict | None,
+                     ttl_s: float | None = None, ok: bool = True) -> str | None:
+        """``arm`` only if no stop began since ``epoch`` was read, checked and armed under ONE state-lock hold.
+
+        Returns the new lease id, or None when a stop got in first (nothing is armed).
+        """
+        with self._state_lock:
+            if self._stop_epoch != epoch:
+                return None
+            return self.arm(action, params, ttl_s=ttl_s, ok=ok)
+
     def begin_stop(self) -> str | None:
         """A stop is starting: bump the epoch and return the id of the lease it is stopping (None if none)."""
         with self._state_lock:
@@ -251,9 +263,29 @@ def _renew_state(lease: BodyLease, params: dict | None) -> dict:
             "detail": {"lease_id": lease_id, "reason": reason}}
 
 
+def _preempted(adapter, lease: BodyLease, name: str, params: dict | None, state: dict | None) -> dict:
+    """A stop got in before/while this motion ran: make sure the body is stopped and report ``preempted``.
+
+    ``preempted`` is final, like ``rejected``: the brain must not re-send the motion (an operator's stop would
+    otherwise be undone by the brain's retry). If the extra STOP cannot be confirmed, keep guarding the body.
+    """
+    try:
+        again = dispatch(adapter, "stop", {})
+    except Exception as exc:  # noqa: BLE001
+        again = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    if again.get("status") != "completed":
+        lease.arm(name, params, ttl_s=RETRY_TTL_S, ok=False)  # unsure the body is stopped: keep guarding it
+    base = {"request_id": (state or {}).get("request_id") or str(uuid.uuid4()), "action": name,
+            "updated_at": now_iso()}
+    return {**base, "status": PREEMPTED, "error": "preempted by a stop", "detail": {"preempted": True}}
+
+
 def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None = None) -> dict:
     """``dispatch`` plus the motion lease — the single body entry point for every seam backend."""
     name = _action_name(action)
+    # read BEFORE waiting for the lock: a stop that begins while this call is queued behind a hung motion must
+    # still preempt it, even though that stop skipped the lock
+    epoch = lease.stop_epoch()
     if name in RELEASING_ACTIONS:
         guard = _lock_for_stop(lease.exec_lock, ESTOP_LOCK_WAIT_S if name == "estop" else STOP_LOCK_WAIT_S)
     else:
@@ -274,28 +306,22 @@ def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None
                     "detail": {"renewed": True, "lease_id": lease.lease_id(), "lease_ttl_s": lease.ttl_s},
                     "error": None,
                 }
-            epoch = lease.stop_epoch()
-            state = dispatch(adapter, action, params)
             if lease.stop_epoch() != epoch:
-                # a stop ran while this motion call was in flight (it skipped the lock on purpose). The
-                # motion's late effect must not outlive that stop: stop again, hand out no lease.
-                try:
-                    again = dispatch(adapter, "stop", {})
-                except Exception as exc:  # noqa: BLE001
-                    again = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                if again.get("status") != "completed":
-                    lease.arm(name, params, ttl_s=RETRY_TTL_S, ok=False)  # unsure the body is stopped: guard it
-                return {**state, "status": "failed", "error": "preempted by a stop while in flight",
-                        "detail": {"preempted": True}}
+                return _preempted(adapter, lease, name, params, None)  # a stop ran while we queued: don't run
+            state = dispatch(adapter, action, params)
             if state.get("status") in ("completed", "failed"):
                 # arm even on `failed`: a half-started gait may be moving, and the lease will STOP it. Only a
                 # completed motion is healthy; a repeat of a failed one runs again rather than "renewing" it.
                 healthy = state.get("status") == "completed"
-                lease_id = lease.arm(name, params, ok=healthy)
+                lease_id = lease.arm_if_epoch(epoch, name, params, ok=healthy)
+                if lease_id is None:
+                    return _preempted(adapter, lease, name, params, state)  # a stop landed while it ran
                 detail = {**(state.get("detail") or {}), "lease_ttl_s": lease.ttl_s}
                 if healthy:
                     detail["lease_id"] = lease_id  # the handle the brain renews with; not for a failed start
                 state = {**state, "detail": detail}
+            elif lease.stop_epoch() != epoch:
+                return _preempted(adapter, lease, name, params, state)
             return state
         captured = lease.begin_stop() if name in RELEASING_ACTIONS else None
         state = dispatch(adapter, action, params)

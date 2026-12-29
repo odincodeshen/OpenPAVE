@@ -53,7 +53,8 @@ IMMEDIATE_ACTIONS = frozenset({"stop", "estop", "home"})
 
 
 # A body's definitive "no" — retrying cannot change it, so it is not a failed *delivery*.
-REFUSED_STATUSES = frozenset({"rejected", "unsupported"})
+# ``preempted``: a stop got in first, so the motion did not run. Re-sending it would undo that stop.
+REFUSED_STATUSES = frozenset({"rejected", "unsupported", "preempted"})
 STOP_ACTIONS = frozenset({"stop", "estop"})
 
 

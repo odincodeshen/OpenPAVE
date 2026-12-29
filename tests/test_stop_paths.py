@@ -142,6 +142,94 @@ class LateMotionAfterStopTests(unittest.TestCase):
         self.assertIsNone(lease.active_action())
 
 
+class QueuedMotionAfterStopTests(unittest.TestCase):
+    """N1: a motion sent BEFORE a stop but waiting on the lock must not run AFTER it."""
+
+    def test_motion_queued_behind_a_hung_motion_is_preempted_by_a_stop(self):
+        adapter = HangableAdapter()
+        lease = BodyLease(ttl_s=5.0)
+        results: dict = {}
+
+        def call(key, params):
+            results[key] = guarded_dispatch(adapter, lease, "trot", params)
+
+        m1 = threading.Thread(target=call, args=("m1", {"a": 1}), daemon=True)
+        m1.start()
+        self.assertTrue(adapter.in_trot.wait(2))
+        m2 = threading.Thread(target=call, args=("m2", {"a": 2}), daemon=True)
+        m2.start()
+        time.sleep(0.2)  # m2 is now queued on the lock (epoch read at entry)
+        with mock.patch.object(lease_module, "STOP_LOCK_WAIT_S", 0.1):
+            self.assertEqual(guarded_dispatch(adapter, lease, "stop", {})["status"], "completed")
+        adapter.release.set()
+        m1.join(3)
+        m2.join(3)
+        self.assertEqual(adapter.calls.count("trot"), 1, "the queued motion ran after the stop")
+        self.assertEqual(results["m1"]["status"], "preempted")
+        self.assertEqual(results["m2"]["status"], "preempted")
+        self.assertIsNone(lease.active_action(), "a motion queued before the stop armed a lease after it")
+        self.assertNotIn("lease_id", results["m2"].get("detail") or {})
+
+    def test_a_motion_sent_after_the_stop_still_runs(self):
+        adapter = HangableAdapter()
+        adapter.release.set()
+        lease = BodyLease(ttl_s=5.0)
+        guarded_dispatch(adapter, lease, "stop", {})
+        state = guarded_dispatch(adapter, lease, "trot", {})
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(lease.active_action(), "trot")
+
+
+class AtomicArmTests(unittest.TestCase):
+    """N2: the epoch check and the arm happen under one state-lock hold."""
+
+    def test_arm_if_epoch_refuses_after_a_stop_began(self):
+        lease = BodyLease(ttl_s=5.0)
+        epoch = lease.stop_epoch()
+        lease.begin_stop()
+        self.assertIsNone(lease.arm_if_epoch(epoch, "trot", {}))
+        self.assertIsNone(lease.active_action())
+
+    def test_arm_if_epoch_arms_when_no_stop_intervened(self):
+        lease = BodyLease(ttl_s=5.0)
+        lease_id = lease.arm_if_epoch(lease.stop_epoch(), "trot", {})
+        self.assertEqual(lease.lease_id(), lease_id)
+
+    def test_a_stop_landing_between_dispatch_and_arm_leaves_no_healthy_lease(self):
+        adapter = HangableAdapter()
+        adapter.release.set()
+        lease = BodyLease(ttl_s=5.0)
+        real = lease.arm_if_epoch
+
+        def stop_then_arm(*a, **kw):
+            lease.begin_stop()  # the stop lands exactly in the old check-then-arm gap
+            return real(*a, **kw)
+
+        with mock.patch.object(lease, "arm_if_epoch", side_effect=stop_then_arm):
+            state = guarded_dispatch(adapter, lease, "trot", {})
+        self.assertEqual(state["status"], "preempted")
+        self.assertIsNone(lease.active_action())
+        self.assertIn("stop", adapter.calls)
+
+
+class PreemptedIsFinalTests(unittest.TestCase):
+    """N4: the brain must not re-send a preempted motion."""
+
+    def test_preempted_is_a_final_status_for_the_motion_gate(self):
+        from scripts.run_live import MotionGate, REFUSED_STATUSES
+
+        self.assertIn("preempted", REFUSED_STATUSES)
+        gate = MotionGate(confirmations=1)
+        self.assertEqual(gate.admit("trot", 0.0), "trot")
+        gate.delivered("trot")  # what run_live does for a REFUSED status
+        self.assertIsNone(gate.admit("trot", 100.0), "the preempted motion was re-sent")
+
+    def test_failed_start_is_still_retryable(self):
+        from scripts.run_live import REFUSED_STATUSES
+
+        self.assertNotIn("failed", REFUSED_STATUSES)
+
+
 class CommandTimeoutTests(unittest.TestCase):
     def test_runner_returns_timeout_rc_instead_of_hanging(self):
         with mock.patch.dict("os.environ", {"OPENPAVE_CMD_TIMEOUT_S": "0.3"}):
