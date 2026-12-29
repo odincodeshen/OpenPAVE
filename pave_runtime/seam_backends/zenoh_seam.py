@@ -15,7 +15,8 @@ import time
 
 import zenoh  # lazy: only imported when the raw_zenoh backend is selected
 
-from pave_runtime.lease import BodyLease, check_watcher, guarded_dispatch
+from pave_runtime.body_dispatch import BodyDispatcher
+from pave_runtime.lease import BodyLease, check_watcher
 
 ACTION_KEY = "openpave/action"        # down: {action, params}
 STATE_KEY = "openpave/action_state"   # up: state dict
@@ -44,14 +45,19 @@ class ZenohSeam:
         session = zenoh.open(_config())
         pub = session.declare_publisher(STATE_KEY)
         lease = BodyLease()  # dead-man switch: a leased motion the brain stops renewing is STOPped here
+        dispatcher = BodyDispatcher(adapter, lease)
 
         def on_action(sample) -> None:
             try:
                 p = json.loads(_payload_bytes(sample))
             except json.JSONDecodeError:
                 return
-            state = guarded_dispatch(adapter, lease, p.get("action", ""), p.get("params"))
-            pub.put(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+            # zenoh runs one subscriber's callbacks one at a time: never run the action inline, or a hung motion
+            # holds this thread and the stop that arrives next waits behind it
+            dispatcher.submit(
+                p.get("action", ""), p.get("params"),
+                lambda state: pub.put(json.dumps(state, ensure_ascii=False).encode("utf-8")),
+            )
 
         session.declare_subscriber(ACTION_KEY, on_action)
         watcher = asyncio.ensure_future(
@@ -65,6 +71,7 @@ class ZenohSeam:
                 check_watcher(watcher)  # no dead-man switch -> stop serving (the caller then STOPs the body)
         finally:
             watcher.cancel()
+            dispatcher.close()
             session.close()
 
     async def send(self, action: str, params: dict | None = None,

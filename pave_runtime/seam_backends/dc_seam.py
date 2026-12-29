@@ -15,7 +15,8 @@ import json
 import os
 import types
 
-from pave_runtime.lease import RENEW_ACTION, BodyLease, check_watcher, guarded_dispatch
+from pave_runtime.body_dispatch import BodyDispatcher
+from pave_runtime.lease import RENEW_ACTION, BodyLease, check_watcher
 
 _SAFETY_CRITICAL = frozenset({"estop", "stop"})
 _SENSING = frozenset({"get_image"})
@@ -46,11 +47,13 @@ class DeviceConnectSeam:
         dtype = os.getenv("DEVICE_TYPE", self.device_type)
 
         lease = BodyLease()  # dead-man switch: a leased motion the brain stops renewing is STOPped here
+        dispatcher = BodyDispatcher(adapter, lease)  # own worker threads: stops never queue behind a motion
 
         def _make_rpc(action: str):
             async def method(self, params: dict | None = None) -> dict:
-                # off the event loop: a hung motion call must not freeze the watcher or the stop RPCs
-                return await asyncio.to_thread(guarded_dispatch, adapter, lease, action, params)
+                # off the event loop and off the shared default pool: a hung motion call must freeze neither
+                # the watcher nor the stop RPCs
+                return await dispatcher.call(action, params)
             method.__name__ = action
             method.__doc__ = f"Run the '{action}' capability.\n\nArgs:\n    params: capability params dict."
             return rpc(name=action, labels=_function_labels(action))(method)
@@ -95,6 +98,7 @@ class DeviceConnectSeam:
         finally:
             watcher.cancel()
             runtime.cancel()
+            dispatcher.close()
 
     async def send(self, action: str, params: dict | None = None,
                    *, target: str | None = None, timeout: float = 5.0) -> dict:

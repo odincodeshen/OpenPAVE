@@ -54,6 +54,8 @@ async def main() -> None:
         params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
         state = await seam.send(action, params)
         print("state:", json.dumps(state, ensure_ascii=False))
+        if action in ("stop", "estop") and (state or {}).get("status") != "completed":
+            raise StopUnconfirmed(state)  # a stop that was not confirmed must not exit 0
 
     else:
         print(f"unknown mode {mode!r}; use 'serve' or 'send'", file=sys.stderr)

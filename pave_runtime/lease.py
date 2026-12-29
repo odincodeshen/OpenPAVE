@@ -55,6 +55,12 @@ LEASE_LOST = "lease_lost"  # state status: the lease named by a renewal is not r
 DEFAULT_TTL_S = 5.0
 RETRY_TTL_S = 1.0  # if the lease-expiry STOP fails, try again this soon
 
+# A leased motion is guarded from the moment it is dispatched, not only after the adapter returns: a call that
+# hangs after the gait has already started would otherwise leave the body running with no dead-man switch. The
+# guard lives this long (longer than a normal TTL, because starting a gait can legitimately take several
+# seconds); it is replaced by the real lease when the motion completes.
+START_GUARD_TTL_S = 30.0
+
 # A stop must never queue forever behind a hung motion call that holds ``exec_lock``. A plain ``stop`` (and the
 # expiry STOP) waits this long for the lock, then goes ahead anyway; an ``estop`` does not wait at all.
 STOP_LOCK_WAIT_S = 1.0
@@ -74,6 +80,12 @@ def _lock_for_stop(lock, wait_s: float):
     finally:
         if got:
             lock.release()
+
+
+def is_priority_action(action: str) -> bool:
+    """Stop-class verbs and lease renewals: they must never queue behind a motion call."""
+    name = _action_name(action)
+    return name in RELEASING_ACTIONS or name == RENEW_ACTION
 
 
 def check_watcher(watcher) -> None:
@@ -165,6 +177,12 @@ class BodyLease:
             if self._stop_epoch != epoch:
                 return None
             return self.arm(action, params, ttl_s=ttl_s, ok=ok)
+
+    def guard_after_failed_stop(self) -> None:
+        """A STOP did not complete: the body may still be moving. Replace whatever lease there is with an
+        unhealthy guard (renewals refused) that retries the STOP shortly, held or not."""
+        with self._state_lock:
+            self.arm(self._action or "stop", self._params, ttl_s=RETRY_TTL_S, ok=False)
 
     def begin_stop(self) -> str | None:
         """A stop is starting: bump the epoch and return the id of the lease it is stopping (None if none)."""
@@ -280,12 +298,22 @@ def _preempted(adapter, lease: BodyLease, name: str, params: dict | None, state:
     return {**base, "status": PREEMPTED, "error": "preempted by a stop", "detail": {"preempted": True}}
 
 
-def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None = None) -> dict:
-    """``dispatch`` plus the motion lease — the single body entry point for every seam backend."""
+def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None = None,
+                     *, epoch: int | None = None) -> dict:
+    """``dispatch`` plus the motion lease — the single body entry point for every seam backend.
+
+    ``epoch`` is the stop epoch read when the request ARRIVED. A transport that queues requests before calling
+    this (a callback thread, an executor) passes it, so a stop that began while the request waited preempts it.
+    Left out, it is read here.
+    """
     name = _action_name(action)
+    # a stop announces itself BEFORE it waits for the lock, so anything older that is queued or about to run is
+    # preempted even if the hung call returns during the wait
+    captured = lease.begin_stop() if name in RELEASING_ACTIONS else None
     # read BEFORE waiting for the lock: a stop that begins while this call is queued behind a hung motion must
     # still preempt it, even though that stop skipped the lock
-    epoch = lease.stop_epoch()
+    if epoch is None:
+        epoch = lease.stop_epoch()
     if name in RELEASING_ACTIONS:
         guard = _lock_for_stop(lease.exec_lock, ESTOP_LOCK_WAIT_S if name == "estop" else STOP_LOCK_WAIT_S)
     else:
@@ -308,7 +336,16 @@ def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None
                 }
             if lease.stop_epoch() != epoch:
                 return _preempted(adapter, lease, name, params, None)  # a stop ran while we queued: don't run
+            guard_id = None
+            if lease.active_action() is None:
+                # nothing is guarding the body yet: guard it while the adapter call runs, so a call that hangs
+                # after the gait started still ends in a STOP. (An existing lease already guards it.)
+                guard_id = lease.arm_if_epoch(epoch, name, params, ttl_s=START_GUARD_TTL_S, ok=False)
+                if guard_id is None:
+                    return _preempted(adapter, lease, name, params, None)
             state = dispatch(adapter, action, params)
+            if state.get("status") not in ("completed", "failed") and guard_id is not None:
+                lease.disarm_if(guard_id, "rejected")  # it never started (rejected / unsupported): nothing to guard
             if state.get("status") in ("completed", "failed"):
                 # arm even on `failed`: a half-started gait may be moving, and the lease will STOP it. Only a
                 # completed motion is healthy; a repeat of a failed one runs again rather than "renewing" it.
@@ -323,12 +360,14 @@ def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None
             elif lease.stop_epoch() != epoch:
                 return _preempted(adapter, lease, name, params, state)
             return state
-        captured = lease.begin_stop() if name in RELEASING_ACTIONS else None
         state = dispatch(adapter, action, params)
-        if name in RELEASING_ACTIONS and state.get("status") == "completed":
-            # only once the STOP really completed (a failed STOP stays protected), and only the lease that was
-            # running when it began: a newer motion's lease is not this stop's to delete
-            lease.disarm_if(captured, "stopped")
+        if name in RELEASING_ACTIONS:
+            if state.get("status") == "completed":
+                # only once the STOP really completed, and only the lease that was running when it began: a
+                # newer motion's lease is not this stop's to delete
+                lease.disarm_if(captured, "stopped")
+            else:
+                lease.guard_after_failed_stop()  # unconfirmed: stop renewals, retry the STOP, whatever was held
         return state
 
 
