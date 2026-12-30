@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 
 import zenoh  # lazy: only imported when the raw_zenoh backend is selected
 
@@ -50,13 +51,16 @@ class ZenohSeam:
         def on_action(sample) -> None:
             try:
                 p = json.loads(_payload_bytes(sample))
-            except json.JSONDecodeError:
+            except (ValueError, UnicodeDecodeError):  # bad JSON or bad UTF-8: not ours to act on
+                return
+            if not isinstance(p, dict):
                 return
             # zenoh runs one subscriber's callbacks one at a time: never run the action inline, or a hung motion
             # holds this thread and the stop that arrives next waits behind it
             dispatcher.submit(
                 p.get("action", ""), p.get("params"),
                 lambda state: pub.put(json.dumps(state, ensure_ascii=False).encode("utf-8")),
+                request_id=p.get("request_id") if isinstance(p.get("request_id"), str) else None,
             )
 
         session.declare_subscriber(ACTION_KEY, on_action)
@@ -78,11 +82,23 @@ class ZenohSeam:
                    *, target: str | None = None, timeout: float = 5.0) -> dict:
         session = zenoh.open(_config())
         try:
+            request_id = uuid.uuid4().hex
             replies: list[dict] = []
-            session.declare_subscriber(STATE_KEY, lambda s: replies.append(json.loads(_payload_bytes(s))))
+
+            def on_state(sample) -> None:
+                try:
+                    state = json.loads(_payload_bytes(sample))
+                except (ValueError, UnicodeDecodeError):
+                    return
+                # the state key is shared: only OUR request's reply counts. Another client's `completed` must
+                # never confirm our stop.
+                if isinstance(state, dict) and state.get("request_id") == request_id:
+                    replies.append(state)
+
+            session.declare_subscriber(STATE_KEY, on_state)
             pub = session.declare_publisher(ACTION_KEY)
             await asyncio.sleep(0.5)  # let discovery + subscription match
-            pub.put(json.dumps({"action": action, "params": params or {}}).encode("utf-8"))
+            pub.put(json.dumps({"action": action, "params": params or {}, "request_id": request_id}).encode("utf-8"))
             deadline = time.time() + timeout
             while time.time() < deadline and not replies:
                 await asyncio.sleep(0.05)

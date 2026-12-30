@@ -54,7 +54,10 @@ class DeviceConnectRenewWiringTests(unittest.TestCase):
 
         captured: dict = {}
         adapter = RecordingAdapter()
-        with mock.patch.dict(sys.modules, _fake_device_connect(captured)):
+        # the fake runtime returns at once, so serve() ends and would close the dispatcher; these tests call the
+        # RPCs afterwards, as the live runtime would while serving, so keep the dispatcher open
+        with mock.patch.dict(sys.modules, _fake_device_connect(captured)), \
+                mock.patch("pave_runtime.body_dispatch.BodyDispatcher.close"):
             asyncio.run(DeviceConnectSeam().serve(adapter))
         return captured["driver"], adapter
 
