@@ -291,3 +291,287 @@ async def _fast_sleep(delay, *a, **k):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------------------------------
+# Findings 1-6 from the review of ea50466
+# ---------------------------------------------------------------------------------------------------
+import os
+
+from control_daemon.adapters import PuppyPiBridgeAdapter, PuppyPiLocalAdapter
+from pave_runtime.lease import StopToken
+
+
+class Finding1SerialDrainTests(unittest.TestCase):
+    """device_connect awaits each command handler in a serial drain loop: a hung motion held up the estop."""
+
+    def _fake_device_connect(self, captured):
+        edge = types.ModuleType("device_connect_edge")
+        drivers = types.ModuleType("device_connect_edge.drivers")
+        dtypes = types.ModuleType("device_connect_edge.types")
+
+        class DeviceDriver:
+            def __init__(self):
+                pass
+
+            def _invalidate_caches(self):
+                pass
+
+        def rpc(name=None, labels=None):
+            def deco(fn):
+                fn._rpc_name = name or fn.__name__
+                return fn
+            return deco
+
+        class Messaging:
+            def __init__(self):
+                self.cb = None
+
+            async def subscribe(self, subject, callback=None, **kw):
+                self.cb = callback
+
+        class DeviceRuntime:
+            def __init__(self, driver, device_id):
+                self.driver = driver
+                self.messaging = Messaging()
+                self._tasks = set()
+                captured["runtime"] = self
+
+            def _track_task(self, task):
+                self._tasks.add(task)
+                return task
+
+            async def _cmd_subscription(self):
+                driver = self.driver
+
+                async def on_msg(data, reply_subject=None):  # what the library's handler does
+                    await getattr(driver, data)({})
+                await self.messaging.subscribe("cmd", callback=on_msg)
+
+            async def run(self):
+                await self._cmd_subscription()
+                queue = captured["queue"]
+                while True:  # the library's drain loop: awaits each callback before taking the next message
+                    msg = await queue.get()
+                    if msg is None:
+                        return
+                    await self.messaging.cb(msg, None)
+
+        drivers.DeviceDriver, drivers.rpc = DeviceDriver, rpc
+        edge.DeviceRuntime = DeviceRuntime
+        dtypes.DeviceIdentity = dtypes.DeviceStatus = lambda **kw: kw
+        return {"device_connect_edge": edge, "device_connect_edge.drivers": drivers,
+                "device_connect_edge.types": dtypes}
+
+    def test_estop_overtakes_a_hung_motion_in_the_commands_drain_loop(self):
+        from pave_runtime.seam_backends.dc_seam import DeviceConnectSeam
+
+        adapter = Adapter()
+        seen_at: dict = {}
+
+        captured_modules = {}
+        modules = self._fake_device_connect(captured_modules)
+        queue_holder = {}
+
+        async def runner():
+            queue_holder["queue"] = asyncio.Queue()
+            captured_modules["queue"] = queue_holder["queue"]
+            serve = asyncio.ensure_future(DeviceConnectSeam().serve(adapter))
+            await asyncio.sleep(0.2)
+            await queue_holder["queue"].put("trot")
+            await asyncio.sleep(0.3)
+            t0 = time.monotonic()
+            await queue_holder["queue"].put("estop")
+            for _ in range(100):
+                if adapter.estop_seen.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            seen_at["delay"] = (time.monotonic() - t0) if adapter.estop_seen.is_set() else None
+            adapter.release.set()
+            await queue_holder["queue"].put(None)
+            await asyncio.wait_for(serve, 10)
+
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(lease_module, "STOP_LOCK_WAIT_S", 0.05):
+            asyncio.run(runner())
+        self.assertIsNotNone(seen_at["delay"], "estop never reached the adapter behind a hung motion")
+        self.assertLess(seen_at["delay"], 1.0)
+
+
+class Finding2And3CloseTests(unittest.TestCase):
+    def test_first_stop_goes_out_immediately_and_repeats_while_a_motion_is_running(self):
+        adapter = Adapter()
+        adapter.capabilities = frozenset({"stop", "estop", "trot"})
+        lease = BodyLease(ttl_s=5.0)
+        dispatcher = BodyDispatcher(adapter, lease)
+        dispatcher.submit("trot", {}, lambda s: None)
+        self.assertTrue(adapter.in_trot.wait(2))
+        times: list[float] = []
+        orig = adapter.execute
+
+        def timed(action, params):
+            if action in ("stop", "estop"):
+                times.append(time.monotonic())
+            return orig(action, params)
+
+        adapter.execute = timed
+        t0 = time.monotonic()
+        with mock.patch("pave_runtime.body_dispatch.CLOSE_REPEAT_S", 0.1):
+            result = dispatcher.close(wait_s=0.55)
+        adapter.release.set()
+        self.assertFalse(result, "close() claimed success with a motion call still running")
+        self.assertLess(times[0] - t0, 0.2, "the first STOP waited")
+        self.assertGreaterEqual(len(times), 3, f"STOP not repeated while the motion ran: {times}")
+
+    def test_close_returns_true_once_the_motion_call_returned_and_stop_is_confirmed(self):
+        adapter = Adapter()
+        lease = BodyLease(ttl_s=5.0)
+        dispatcher = BodyDispatcher(adapter, lease)
+        dispatcher.submit("trot", {}, lambda s: None)
+        self.assertTrue(adapter.in_trot.wait(2))
+        threading.Timer(0.3, adapter.release.set).start()
+        with mock.patch("pave_runtime.body_dispatch.CLOSE_REPEAT_S", 0.1):
+            self.assertTrue(dispatcher.close(wait_s=5))
+
+
+class Finding4GuardTests(unittest.TestCase):
+    def test_an_old_stop_does_not_release_a_newer_motions_guard(self):
+        clock = FakeClock()
+        lease = BodyLease(ttl_s=5.0, clock=clock)
+        token = lease.begin_stop()  # the old estop begins and runs slowly
+        self.assertIsInstance(token, StopToken)
+        lease.arm("trot", {}, ttl_s=1.0, ok=False)  # meanwhile a newer motion half-starts and fails: guard
+        lease.release_stale_guard(token.arm_seq)  # the old estop completes
+        self.assertIsNotNone(lease.active_action(), "the old stop deleted the newer motion's guard")
+
+    def test_a_guard_armed_before_the_stop_is_released_by_it(self):
+        lease = BodyLease(ttl_s=5.0, clock=FakeClock())
+        lease.arm("trot", {}, ttl_s=1.0, ok=False)
+        token = lease.begin_stop()
+        lease.release_stale_guard(token.arm_seq)
+        self.assertIsNone(lease.active_action())
+
+    def test_end_to_end_through_guarded_dispatch(self):
+        clock = FakeClock()
+        adapter = Adapter()
+        adapter.release.set()
+        lease = BodyLease(ttl_s=5.0, clock=clock)
+        slow = threading.Event()
+        started = threading.Event()
+        real = adapter.execute
+
+        def execute(action, params):
+            if action == "estop":
+                started.set()
+                slow.wait(5)
+            return real(action, params)
+
+        adapter.execute = execute
+        out: dict = {}
+        t = threading.Thread(target=lambda: out.update(e=guarded_dispatch(adapter, lease, "estop", {})), daemon=True)
+        t.start()
+        self.assertTrue(started.wait(2))
+        adapter.execute = lambda a, p: AdapterActionResult(success=False, steps=[], error="half-started")
+        guarded_dispatch(adapter, lease, "trot", {})  # arms an unhealthy guard (state unknown)
+        self.assertIsNotNone(lease.active_action())
+        slow.set()
+        t.join(3)
+        self.assertEqual(out["e"]["status"], "completed")
+        self.assertIsNotNone(lease.active_action(), "the older estop released the newer motion's guard")
+
+
+class Finding5CancelTests(unittest.TestCase):
+    @staticmethod
+    def _runner(calls):
+        def capture(cmd, stdin_text=None):
+            calls.append(cmd)
+            return 0, json.dumps({"steps": [{"name": "s", "rc": 0}]})
+        return capture
+
+    def test_a_cancelled_motion_does_not_relaunch_over_the_fallback_path(self):
+        calls: list = []
+
+        class Bridge:
+            def ping(self, timeout=None):
+                return True, {"services_ready": True}
+
+            def run_steps(self, steps, timeout=None):
+                adapter.cancel_motion()  # the estop lands while the bridge call is out
+                raise ConnectionError("bridge timed out")
+
+        adapter = PuppyPiBridgeAdapter(runner=lambda c, s=None: 0, capture_runner=self._runner(calls),
+                                       bridge_client=Bridge())
+        result = adapter.execute("trot", {})
+        self.assertFalse(result.success)
+        self.assertEqual(calls, [], "the trot was re-sent over docker after the stop began")
+
+    def test_a_motion_that_starts_after_the_cancel_runs_normally(self):
+        calls: list = []
+        adapter = PuppyPiLocalAdapter(runner=lambda c, s=None: 0, capture_runner=self._runner(calls))
+        adapter.cancel_motion()
+        self.assertTrue(adapter.execute("trot", {}).success)
+        self.assertEqual(len(calls), 1)
+
+    def test_stop_is_never_cancelled_and_a_repeat_stop_does_not_go_home(self):
+        calls: list = []
+        adapter = PuppyPiLocalAdapter(runner=lambda c, s=None: 0, capture_runner=self._runner(calls))
+        adapter.cancel_motion()
+        adapter.execute("stop", {})
+        self.assertEqual(len(calls), 2, "a normal stop is the motion-stop exec plus go_home")
+        calls.clear()
+        adapter.execute("stop", {"repeat": True})
+        self.assertEqual(len(calls), 1, "a repeat stop must not pose the body again")
+
+    def test_a_stop_cancels_the_running_motion_through_the_dispatcher(self):
+        adapter = Adapter()
+        cancelled = []
+        adapter.cancel_motion = lambda: cancelled.append(1)
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        out = _Collector()
+        dispatcher.submit("estop", {}, out.cb("e"))
+        self.assertTrue(out.wait("e"))
+        self.assertTrue(cancelled, "estop did not tell the adapter to cancel in-flight motion")
+        cancelled.clear()
+        dispatcher._arrive("stop")  # on ARRIVAL, before any stop worker is free to run it
+        self.assertTrue(cancelled, "a queued stop did not cancel in-flight motion on arrival")
+        dispatcher.close(wait_s=0)
+
+
+class Finding6CloseRaceTests(unittest.TestCase):
+    def test_a_motion_arriving_while_close_runs_never_executes(self):
+        for entry in ("submit", "call"):
+            adapter = Adapter()
+            adapter.release.set()
+            dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+            real_arrive = dispatcher._arrive
+
+            def arrive(name, _real=real_arrive, _d=dispatcher):
+                _d.close(wait_s=0)  # close() runs exactly between the closed-check and the epoch read
+                return _real(name)
+
+            dispatcher._arrive = arrive
+            if entry == "submit":
+                out = _Collector()
+                dispatcher.submit("trot", {}, out.cb("t"))
+                self.assertTrue(out.wait("t"))
+                status = out.states["t"]["status"]
+            else:
+                status = asyncio.run(dispatcher.call("trot", {}))["status"]
+            self.assertEqual(status, "rejected", entry)
+            self.assertEqual(adapter.count("trot"), 0, f"a motion ran after close() via {entry}")
+
+
+class SeamCliCaseTests(unittest.TestCase):
+    def test_upper_case_stop_that_is_not_confirmed_exits_nonzero(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("seam_cli_mod", os.path.join(
+            os.path.dirname(__file__), "..", "scripts", "seam_cli.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class FakeSeam:
+            async def send(self, action, params=None, **kw):
+                return {"status": "no_reply"}
+
+        with mock.patch.object(mod, "create_seam_transport", lambda: FakeSeam()), \
+                mock.patch.object(sys, "argv", ["seam_cli.py", "send", " STOP "]):
+            self.assertEqual(mod.cli(), 5)

@@ -18,6 +18,7 @@ import zenoh  # lazy: only imported when the raw_zenoh backend is selected
 
 from pave_runtime.body_dispatch import BodyDispatcher
 from pave_runtime.lease import BodyLease, check_watcher
+from pave_runtime.shutdown import StopUnconfirmed
 
 ACTION_KEY = "openpave/action"        # down: {action, params}
 STATE_KEY = "openpave/action_state"   # up: state dict
@@ -74,9 +75,15 @@ class ZenohSeam:
                 await asyncio.sleep(1)
                 check_watcher(watcher)  # no dead-man switch -> stop serving (the caller then STOPs the body)
         finally:
-            watcher.cancel()
-            dispatcher.close()
-            session.close()
+            # off the event loop, watcher still running: STOP now, repeat until no motion call is running
+            try:
+                stopped = await asyncio.to_thread(dispatcher.close)
+            finally:
+                watcher.cancel()
+                session.close()
+            if not stopped:
+                raise StopUnconfirmed({"status": "failed",
+                                       "error": "a motion call was still running when the body shut down"})
 
     async def send(self, action: str, params: dict | None = None,
                    *, target: str | None = None, timeout: float = 5.0) -> dict:

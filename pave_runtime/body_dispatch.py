@@ -15,7 +15,7 @@ Two things happen when a request ARRIVES, not when a worker gets to it:
 from __future__ import annotations
 
 import asyncio
-import threading
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
@@ -26,11 +26,14 @@ from pave_runtime.lease import (
     RENEW_ACTION,
     BodyLease,
     _action_name,
+    _cancel_motion,
     guarded_dispatch,
 )
 
-# How long close() waits for a motion call that is still running before the caller's final STOP.
-CLOSE_WAIT_S = 5.0
+# How long close() keeps STOPping a body whose motion call has not returned before it gives up and reports it.
+# (A motion call can legitimately run for minutes on a real adapter; shutdown has to outlast it or say so.)
+CLOSE_WAIT_S = float(os.environ.get("OPENPAVE_CLOSE_WAIT_S", "30") or 30)
+CLOSE_REPEAT_S = 1.0
 
 
 class BodyDispatcher:
@@ -48,17 +51,24 @@ class BodyDispatcher:
             return self._estop
         return self._stop if name in RELEASING_ACTIONS or name == RENEW_ACTION else self._motion
 
-    def _refuse_when_closed(self, name: str, action: str) -> dict | None:
+    def _refuse_closed(self, action: str, request_id: str | None = None) -> dict:
+        state = {"status": "rejected", "action": str(action), "updated_at": now_iso(),
+                 "error": "body is shutting down"}
+        return {**state, "request_id": request_id} if request_id else state
+
+    def _refuse_when_closed(self, name: str, action: str, request_id: str | None = None) -> dict | None:
         """After close() only stops (and renewals) run: a late motion would restart the body we just stopped."""
         if self._closed and name not in RELEASING_ACTIONS and name != RENEW_ACTION:
-            return {"status": "rejected", "action": str(action), "updated_at": now_iso(),
-                    "error": "body is shutting down"}
+            return self._refuse_closed(action, request_id)
         return None
 
     def _arrive(self, name: str):
         """Per-request bookkeeping done on arrival: the epoch to preempt against, and a stop's announcement."""
         epoch = self.lease.stop_epoch()
-        captured = self.lease.begin_stop() if name in RELEASING_ACTIONS else None
+        captured = None
+        if name in RELEASING_ACTIONS:
+            captured = self.lease.begin_stop()
+            _cancel_motion(self.adapter)  # a motion call already running must not issue its next command
         return epoch, captured
 
     def _run(self, action: str, params: dict | None, epoch: int, captured, request_id: str | None) -> dict:
@@ -96,41 +106,78 @@ class BodyDispatcher:
             reply(self._run(action, params, self.lease.stop_epoch(), None, request_id))
             return
         epoch, captured = self._arrive(name)
+        refused = self._refuse_when_closed(name, action)  # close() may have run between the check and the read
+        if refused is not None:
+            reply(refused)
+            return
 
         def job() -> None:
             reply(self._run(action, params, epoch, captured, request_id))
 
         try:
             self._pool(name).submit(job)
-        except RuntimeError:  # workers already shut down (the body is closing): run it here, never drop a stop
-            job()
+        except RuntimeError:  # workers already shut down (the body is closing)
+            if name in RELEASING_ACTIONS:
+                job()  # never drop a stop: run it here
+            else:
+                reply(self._refuse_closed(action))  # a motion must not run now
 
     async def call(self, action: str, params: dict | None, *, request_id: str | None = None) -> dict:
         """Await the reply (RPC transports)."""
         name = _action_name(action)
-        refused = self._refuse_when_closed(name, action)
+        refused = self._refuse_when_closed(name, action, request_id)
         if refused is not None:
             return refused
         if name == RENEW_ACTION:
             return self._run(action, params, self.lease.stop_epoch(), None, request_id)
         epoch, captured = self._arrive(name)
+        refused = self._refuse_when_closed(name, action)
+        if refused is not None:
+            return refused
         try:
             return await asyncio.get_running_loop().run_in_executor(
                 self._pool(name), self._run, action, params, epoch, captured, request_id)
-        except RuntimeError:  # workers already shut down (the body is closing): run it, never drop a stop
-            return await asyncio.to_thread(self._run, action, params, epoch, captured, request_id)
+        except RuntimeError:  # workers already shut down (the body is closing)
+            if name in RELEASING_ACTIONS:
+                return await asyncio.to_thread(self._run, action, params, epoch, captured, request_id)
+            return self._refuse_closed(action, request_id)
 
     # --- shutdown ----------------------------------------------------------------------------
-    def close(self, wait_s: float = CLOSE_WAIT_S) -> None:
-        """Stop accepting motion, preempt any in flight, and give a running motion call a bounded time to return.
+    def close(self, wait_s: float | None = None) -> bool:
+        """Stop accepting motion, STOP the body now, and keep STOPping until no motion call is running.
 
-        The caller's final ``safe_stop`` runs after this. A motion call that is still running when it does is
-        preempted (it sends its own STOP when it returns) and the guard keeps re-sending STOP meanwhile.
+        Blocking: call it off the event loop (``asyncio.to_thread``). Returns True when the body is stopped and
+        no motion call is still running; False when ``wait_s`` ran out first (the caller must report that: a
+        motion call that lands later is still stopped by its own preempt-STOP, but only if the process lives).
+        The caller's own final ``safe_stop`` runs after this.
         """
+        wait_s = CLOSE_WAIT_S if wait_s is None else wait_s
         self._closed = True
         self.lease.begin_stop()  # a motion that lands from now on preempts itself
+        _cancel_motion(self.adapter)
         for pool in (self._motion, self._stop, self._estop):
             pool.shutdown(wait=False, cancel_futures=True)
         deadline = time.monotonic() + max(0.0, wait_s)
-        while self.lease.motion_in_flight() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        confirmed = False
+        first = True
+        # estop takes no lock wait: the first STOP must not sit a second behind the hung motion call
+        verb = "estop" if "estop" in getattr(self.adapter, "capabilities", ()) else "stop"
+        while True:
+            # the STOP goes out at once, then again every CLOSE_REPEAT_S while a motion call is still running
+            # (it can land a late start after any one STOP)
+            try:
+                state = guarded_dispatch(self.adapter, self.lease, verb, {} if first else {"repeat": True})
+                confirmed = state.get("status") == "completed" or state.get("status") == "unsupported"
+            except Exception as exc:  # noqa: BLE001
+                print(f"[seam] shutdown STOP raised {type(exc).__name__}: {exc}", flush=True)
+                confirmed = False
+            first = False
+            if not self.lease.motion_in_flight() and confirmed:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            end = min(deadline, time.monotonic() + CLOSE_REPEAT_S)
+            while self.lease.motion_in_flight() and time.monotonic() < end:
+                time.sleep(0.05)
+            if not self.lease.motion_in_flight() and confirmed:
+                return True

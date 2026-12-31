@@ -33,7 +33,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from pave_runtime.capability_schema import now_iso
 from pave_runtime.seam import dispatch
@@ -104,6 +104,23 @@ def _ttl_from_env() -> float:
     return value if value > 0 else DEFAULT_TTL_S
 
 
+class StopToken(NamedTuple):
+    """What a stop saw when it began: the lease it is stopping, and how many guards/leases had been armed."""
+
+    lease_id: str | None
+    arm_seq: int
+
+
+def _cancel_motion(adapter) -> None:
+    """Tell the adapter that motion calls already running must not start anything more (best effort)."""
+    cancel = getattr(adapter, "cancel_motion", None)
+    if callable(cancel):
+        try:
+            cancel()
+        except Exception as exc:  # noqa: BLE001  never let a hook stop the stop
+            print(f"[lease] adapter.cancel_motion raised {type(exc).__name__}: {exc}", flush=True)
+
+
 def _action_name(action: Any) -> str:
     return str(action or "").strip().lower()  # same normalization as normalize_action_payload
 
@@ -131,6 +148,8 @@ class BodyLease:
         self._inflight = 0
         # bumped by every stop: a motion that was in flight while a stop ran must not arm a lease afterwards
         self._stop_epoch = 0
+        # counts every arm(): a stop only releases guards armed BEFORE it began, never a newer motion's
+        self._arm_seq = 0
         # why the most recent lease ended, so a late renewal can be told the truth (log value only)
         self._ended: tuple[str, str] | None = None
 
@@ -144,6 +163,7 @@ class BodyLease:
             self._params = dict(params or {})
             self._deadline = self._clock() + (ttl_s if ttl_s is not None else self.ttl_s)
             self._ok = ok
+            self._arm_seq += 1
             self._lease_id = uuid.uuid4().hex
             return self._lease_id
 
@@ -193,11 +213,20 @@ class BodyLease:
         with self._state_lock:
             return self._inflight > 0
 
-    def release_stale_guard(self) -> None:
-        """A STOP completed and no motion call is running: an unhealthy guard has nothing left to guard."""
+    def arm_seq(self) -> int:
+        with self._state_lock:
+            return self._arm_seq
+
+    def release_stale_guard(self, since_seq: int | None = None) -> None:
+        """A STOP completed and no motion call is running: an unhealthy guard has nothing left to guard.
+
+        ``since_seq`` is the arm count when that stop began: a guard armed after it belongs to a newer motion
+        (e.g. one that half-started and failed while this stop was still running) and is left alone.
+        """
         with self._state_lock:
             if self._inflight == 0 and self._lease_id is not None and not self._ok:
-                self.disarm("stopped")
+                if since_seq is None or self._arm_seq <= since_seq:
+                    self.disarm("stopped")
 
     def guard_after_failed_stop(self) -> None:
         """A STOP did not complete: the body may still be moving. Replace whatever lease there is with an
@@ -205,15 +234,16 @@ class BodyLease:
         with self._state_lock:
             self.arm(self._action or "stop", self._params, ttl_s=RETRY_TTL_S, ok=False)
 
-    def begin_stop(self) -> str | None:
-        """A stop is starting: bump the epoch and return the id of the lease it is stopping (None if none)."""
+    def begin_stop(self) -> StopToken:
+        """A stop is starting: bump the epoch and return what it is stopping (the lease id, the arm count)."""
         with self._state_lock:
             self._stop_epoch += 1
             self._ok = False  # from now on the running lease can no longer be renewed (a stop is under way)
-            return self._lease_id
+            return StopToken(self._lease_id, self._arm_seq)
 
-    def disarm_if(self, lease_id: str | None, reason: str = "stopped") -> None:
+    def disarm_if(self, captured, reason: str = "stopped") -> None:
         """Disarm only the lease a stop captured on entry; a lease armed since then belongs to a newer motion."""
+        lease_id = captured.lease_id if isinstance(captured, StopToken) else captured
         with self._state_lock:
             if self._lease_id == lease_id:
                 self.disarm(reason)
@@ -256,15 +286,19 @@ class BodyLease:
     # --- expiry ------------------------------------------------------------------------------
     def expire_if_due(self, adapter) -> dict | None:
         """If the lease ran out, STOP the body now. Returns an event dict, or None if nothing was due."""
-        with _lock_for_stop(self.exec_lock, STOP_LOCK_WAIT_S):
+        with self._state_lock:
+            # an unhealthy guard being re-run is a REPEAT stop: do not wait the lock out again, do not go home
+            repeat = self._action is not None and not self._ok
+        with _lock_for_stop(self.exec_lock, 0.0 if repeat else STOP_LOCK_WAIT_S):
             if not self.expired():  # re-check under the lock: a renewal may have just landed
                 return None
             with self._state_lock:
                 action, params, lease_id = self._action, self._params, self._lease_id
             self.begin_stop()  # a motion call still in flight must not re-arm after this STOP
+            _cancel_motion(adapter)
             self.disarm("expired")
             try:
-                state = dispatch(adapter, "stop", {})
+                state = dispatch(adapter, "stop", {"repeat": True} if repeat else {})
             except Exception as exc:  # whatever went wrong, the body may still be moving: keep guarding it
                 state = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             if state.get("status") != "completed" or self.motion_in_flight():
@@ -310,6 +344,7 @@ def _preempted(adapter, lease: BodyLease, name: str, params: dict | None, state:
     ``preempted`` is final, like ``rejected``: the brain must not re-send the motion (an operator's stop would
     otherwise be undone by the brain's retry). If the extra STOP cannot be confirmed, keep guarding the body.
     """
+    seq = lease.arm_seq()
     try:
         again = dispatch(adapter, "stop", {})
     except Exception as exc:  # noqa: BLE001
@@ -317,7 +352,7 @@ def _preempted(adapter, lease: BodyLease, name: str, params: dict | None, state:
     if again.get("status") != "completed":
         lease.arm(name, params, ttl_s=RETRY_TTL_S, ok=False)  # unsure the body is stopped: keep guarding it
     else:
-        lease.release_stale_guard()  # stopped, and no motion call left running: the guard is done
+        lease.release_stale_guard(seq)  # stopped, and no motion call left running: the guard is done
     base = {"request_id": (state or {}).get("request_id") or str(uuid.uuid4()), "action": name,
             "updated_at": now_iso()}
     return {**base, "status": PREEMPTED, "error": "preempted by a stop", "detail": {"preempted": True}}
@@ -343,6 +378,7 @@ def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None
         return _renew_state(lease, params)  # never waits for exec_lock: it only touches lease state
     if name in RELEASING_ACTIONS:
         captured = lease.begin_stop() if stop_captured is _UNSET else stop_captured
+        _cancel_motion(adapter)  # motion calls already running must not start anything more
     else:
         captured = None
     # read BEFORE waiting for the lock: a stop that begins while this call is queued behind a hung motion must
@@ -408,8 +444,8 @@ def guarded_dispatch(adapter, lease: BodyLease, action: str, params: dict | None
                     # STOP until it returns
                     lease.guard_after_failed_stop()
                 else:
-                    lease.release_stale_guard()
-            else:
+                    lease.release_stale_guard(captured.arm_seq if isinstance(captured, StopToken) else None)
+            elif state.get("status") != "unsupported":  # a body with no stop has nothing to retry
                 lease.guard_after_failed_stop()  # unconfirmed: stop renewals, retry the STOP, whatever was held
         return state
 

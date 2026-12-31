@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import threading
+import types
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,8 +103,36 @@ class LocomotionCapabilityMixin:
     # common safe verbs + locomotion class-specific verbs
     capabilities = frozenset({"stop", "estop", "home", "trot", "move"})
 
+    # --- cancelling motion that is already running -------------------------------------------
+    # A stop cannot reach into a command that is already executing, but it CAN keep that call from issuing
+    # its NEXT command (a retry over the fallback path, a further step): ``cancel_motion`` bumps a generation,
+    # and a motion call that began before it sees itself cancelled at its next command boundary.
+    def _cancel_state(self):
+        state = self.__dict__.get("_cancel_state_obj")
+        if state is None:
+            state = self.__dict__.setdefault(
+                "_cancel_state_obj", types.SimpleNamespace(lock=threading.Lock(), gen=0, tls=threading.local()))
+        return state
+
+    def cancel_motion(self) -> None:
+        st = self._cancel_state()
+        with st.lock:
+            st.gen += 1
+
+    def motion_cancelled(self) -> bool:
+        """True when the motion call running on THIS thread began before the latest ``cancel_motion``."""
+        st = self._cancel_state()
+        started = getattr(st.tls, "gen", None)
+        return started is not None and started != st.gen
+
+    def _is_repeat_stop(self) -> bool:
+        return bool(getattr(self._cancel_state().tls, "repeat", False))
+
     def execute(self, action: str, params: dict[str, Any] | None = None) -> AdapterActionResult:
         params = params or {}
+        st = self._cancel_state()
+        st.tls.gen = None if action in ("stop", "estop") else st.gen  # a stop is never cancelled
+        st.tls.repeat = action in ("stop", "estop") and bool(params.get("repeat"))
         if action in ("stop", "estop"):
             return self.stop()
         if action == "home":
@@ -144,7 +173,8 @@ class RosCliConfig:
         )
 
 
-TIMEOUT_RC = 124  # same code coreutils `timeout` uses; reads as a failed command to every caller
+TIMEOUT_RC = 124
+CANCELLED_RC = 125  # a motion command was not launched because a stop began first  # same code coreutils `timeout` uses; reads as a failed command to every caller
 
 
 def _cmd_timeout_s() -> float:
@@ -383,6 +413,9 @@ class PuppyPiLocalAdapter(PuppyPiAdapter):
     def _run_gait(
         self, steps: list[dict], node_timeout: float | None = None
     ) -> "tuple[int, list[dict]]":
+        if node_timeout is None and self.motion_cancelled():
+            # a stop began after this motion started: do not launch (or re-launch) its commands
+            return CANCELLED_RC, [{"name": "cancelled_by_stop", "return_code": CANCELLED_RC}]
         payload = base64.b64encode(json.dumps({"steps": steps}).encode()).decode()
         # each step carries its own service timeout; the outer `timeout` is a backstop for a
         # wedged runner, so give it slack over the longest step.
@@ -474,6 +507,8 @@ class PuppyPiLocalAdapter(PuppyPiAdapter):
                 return AdapterActionResult.ok(steps)  # robot stopped despite the failed STOP
             return AdapterActionResult.failed("hard-stop failed", steps)
 
+        if self._is_repeat_stop():
+            return self._result(motion)  # the body is already stopped: a repeat must not pose it again
         _, home = self._run_gait(
             [self._svc("/puppy_control/go_home", self._EMPTY, {}, self.call_timeout_sec)]
         )
@@ -553,6 +588,8 @@ class PuppyPiBridgeAdapter(PuppyPiLocalAdapter):
     # ---- the one override: try bridge, else fall back to A ----
     def _run_gait(self, steps, node_timeout=None):
         is_stop = node_timeout is not None  # stop() passes its short stop_timeout_sec
+        if not is_stop and self.motion_cancelled():
+            return CANCELLED_RC, [{"name": "cancelled_by_stop", "return_code": CANCELLED_RC}]
         if self._bridge_usable():
             timeout = self.bridge_stop_timeout if is_stop else self.bridge_call_timeout
             t0 = time.perf_counter()

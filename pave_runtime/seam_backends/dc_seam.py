@@ -17,6 +17,7 @@ import types
 
 from pave_runtime.body_dispatch import BodyDispatcher
 from pave_runtime.lease import RENEW_ACTION, BodyLease, check_watcher
+from pave_runtime.shutdown import StopUnconfirmed
 
 _SAFETY_CRITICAL = frozenset({"estop", "stop"})
 _SENSING = frozenset({"get_image"})
@@ -52,7 +53,7 @@ class DeviceConnectSeam:
         def _make_rpc(action: str):
             async def method(self, params: dict | None = None) -> dict:
                 # off the event loop and off the shared default pool: a hung motion call must freeze neither
-                # the watcher nor the stop RPCs
+                # the watcher nor the stop RPCs (and _ConcurrentCommands lets the stop RPC reach us at all)
                 return await dispatcher.call(action, params)
             method.__name__ = action
             method.__doc__ = f"Run the '{action}' capability.\n\nArgs:\n    params: capability params dict."
@@ -90,15 +91,42 @@ class DeviceConnectSeam:
         watcher = asyncio.ensure_future(
             lease.watch(adapter, emit=lambda e: print("[seam:lease]", json.dumps(e, ensure_ascii=False), flush=True))
         )
-        runtime = asyncio.ensure_future(DeviceRuntime(driver=driver, device_id=device_id).run())
+        class _ConcurrentCommands(DeviceRuntime):
+            """The library awaits each command handler inside its subscription's drain loop, so a command that
+            hangs (a motion) holds up every command behind it, an estop included. Run each command as its own
+            task instead, as the library already does for broadcasts."""
+
+            async def _cmd_subscription(self) -> None:
+                real_subscribe = self.messaging.subscribe
+
+                async def subscribe(subject, callback=None, *args, **kwargs):
+                    async def spawn(*a, **k):
+                        self._track_task(asyncio.ensure_future(callback(*a, **k)))
+                    return await real_subscribe(subject, *args, callback=spawn, **kwargs)
+
+                self.messaging.subscribe = subscribe
+                try:
+                    await super()._cmd_subscription()
+                finally:
+                    self.messaging.subscribe = real_subscribe
+
+        runtime = asyncio.ensure_future(_ConcurrentCommands(driver=driver, device_id=device_id).run())
         try:
             await asyncio.wait({runtime, watcher}, return_when=asyncio.FIRST_COMPLETED)
             check_watcher(watcher)  # watcher gone -> stop serving (the caller then STOPs the body)
             await runtime  # the runtime ended by itself: surface its result / error
         finally:
-            watcher.cancel()
-            runtime.cancel()
-            dispatcher.close()
+            # STOP now and repeat until no motion call is running, off the event loop, with the runtime (so an
+            # estop RPC) and the watcher still alive; only then tear them down
+            try:
+                stopped = await asyncio.to_thread(dispatcher.close)
+            finally:
+                watcher.cancel()
+                runtime.cancel()
+                await asyncio.gather(watcher, runtime, return_exceptions=True)
+            if not stopped:
+                raise StopUnconfirmed({"status": "failed",
+                                       "error": "a motion call was still running when the body shut down"})
 
     async def send(self, action: str, params: dict | None = None,
                    *, target: str | None = None, timeout: float = 5.0) -> dict:
