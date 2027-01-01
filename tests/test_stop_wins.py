@@ -289,9 +289,6 @@ async def _fast_sleep(delay, *a, **k):
     await _real_sleep(min(delay, 0.01))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 # ---------------------------------------------------------------------------------------------------
 # Findings 1-6 from the review of ea50466
@@ -575,3 +572,268 @@ class SeamCliCaseTests(unittest.TestCase):
         with mock.patch.object(mod, "create_seam_transport", lambda: FakeSeam()), \
                 mock.patch.object(sys, "argv", ["seam_cli.py", "send", " STOP "]):
             self.assertEqual(mod.cli(), 5)
+
+
+
+# ---------------------------------------------------------------------------------------------------
+# N1-N8 from the review of 2b63ebe
+# ---------------------------------------------------------------------------------------------------
+import signal as _signal
+
+from control_daemon.adapters import PuppyPiAdapter
+from pave_runtime import body_dispatch as body_dispatch_module
+from pave_runtime import shutdown as shutdown_module
+
+
+class N1NoBusyLoopTests(unittest.TestCase):
+    def test_a_failing_stop_with_nothing_in_flight_is_retried_once_per_interval(self):
+        adapter = Adapter()
+        adapter.capabilities = frozenset({"stop", "estop"})
+        adapter.execute = lambda a, p: (adapter.calls.append(a), AdapterActionResult(success=False, steps=[], error="x"))[1]
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        with mock.patch.object(body_dispatch_module, "CLOSE_REPEAT_S", 0.1):
+            self.assertFalse(dispatcher.close(wait_s=1.0))
+        self.assertLessEqual(len(adapter.calls), 16, f"{len(adapter.calls)} STOPs in 1 s: a busy loop")
+        self.assertGreaterEqual(len(adapter.calls), 5)
+
+
+class N2StopMustFollowTheLandingTests(unittest.TestCase):
+    def test_close_is_not_clean_when_the_stop_after_the_late_motion_fails(self):
+        adapter = Adapter()
+        adapter.capabilities = frozenset({"stop", "estop", "trot"})
+        lease = BodyLease(ttl_s=5.0)
+        dispatcher = BodyDispatcher(adapter, lease)
+        dispatcher.submit("trot", {}, lambda s: None)
+        self.assertTrue(adapter.in_trot.wait(2))
+        real = adapter.execute
+
+        def execute(action, params):
+            if action in ("stop", "estop") and adapter.release.is_set():
+                adapter.calls.append(action)
+                return AdapterActionResult(success=False, steps=[], error="cannot stop now")
+            return real(action, params)
+
+        adapter.execute = execute
+        threading.Timer(0.3, adapter.release.set).start()  # the motion lands after the first (good) STOP
+        with mock.patch.object(body_dispatch_module, "CLOSE_REPEAT_S", 0.1):
+            self.assertFalse(dispatcher.close(wait_s=1.0), "close() reported a clean stop that predates the landing")
+
+
+class N2StopBeganAfterLandingTests(unittest.TestCase):
+    def test_a_stop_that_began_before_the_motion_landed_does_not_make_close_clean(self):
+        adapter = Adapter()
+        adapter.capabilities = frozenset({"stop", "estop", "trot"})
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        landed: list[float] = []
+        real = adapter.execute
+
+        def execute(action, params):
+            if action == "trot":
+                result = real(action, params)
+                landed.append(time.monotonic())  # the motion call has returned: the body may be moving now
+                return result
+            began = time.monotonic()
+            time.sleep(0.25)  # a slow STOP: the motion lands while it is still running
+            if landed and began >= landed[0]:
+                return AdapterActionResult(success=False, steps=[], error="cannot stop the landed motion")
+            return real(action, params)  # began before the landing: reports success, but says nothing about it
+
+        adapter.execute = execute
+        dispatcher.submit("trot", {}, lambda s: None)
+        self.assertTrue(adapter.in_trot.wait(2))
+        threading.Timer(0.1, adapter.release.set).start()
+        with mock.patch.object(body_dispatch_module, "CLOSE_REPEAT_S", 0.05):
+            self.assertFalse(dispatcher.close(wait_s=1.0),
+                             "close() reported clean on a STOP that began before the motion landed")
+
+
+class N3PuppyPiCancelTests(unittest.TestCase):
+    def _adapter(self, calls, on_first=None):
+        def runner(cmd, stdin=None):
+            calls.append(cmd)
+            if on_first and len(calls) == 1:
+                on_first()
+            return 0
+        adapter = PuppyPiAdapter(runner=runner)
+        return adapter
+
+    def test_move_launches_nothing_more_once_a_stop_began(self):
+        calls: list = []
+        holder = {}
+        adapter = self._adapter(calls, on_first=lambda: holder["a"].cancel_motion())
+        holder["a"] = adapter
+        result = adapter.execute("move", {"vx": 0.1, "yaw": 0.0})
+        self.assertEqual(len(calls), 1, f"{len(calls)} commands ran after the estop: {calls}")
+        self.assertFalse(result.success)
+
+    def test_a_repeat_stop_does_not_go_home_and_a_normal_stop_does(self):
+        calls: list = []
+        adapter = self._adapter(calls)
+        with mock.patch("time.sleep"):
+            adapter.execute("stop", {})
+            normal = len(calls)
+            calls.clear()
+            adapter.execute("stop", {"repeat": True})
+        self.assertEqual(normal, 3)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_stop_itself_is_never_cancelled(self):
+        calls: list = []
+        adapter = self._adapter(calls)
+        adapter.cancel_motion()
+        with mock.patch("time.sleep"):
+            self.assertTrue(adapter.execute("stop", {}).success)
+        self.assertEqual(len(calls), 3)
+
+
+class N4HardStopRepeatTests(unittest.TestCase):
+    def _stop(self, pgrep_rc):
+        cmds: list = []
+
+        def runner(cmd, stdin=None):
+            cmds.append(cmd)
+            return pgrep_rc if "pgrep" in cmd else 1  # pkill: nothing to kill
+
+        def capture(cmd, stdin=None):
+            return 1, ""  # the graceful motion-stop fails (gait already killed)
+
+        adapter = PuppyPiLocalAdapter(runner=runner, capture_runner=capture)
+        return adapter.execute("stop", {}), cmds
+
+    def test_nothing_left_to_kill_and_no_gait_process_is_a_confirmed_stop(self):
+        result, cmds = self._stop(pgrep_rc=1)
+        self.assertTrue(result.success)
+        self.assertTrue(any("[p]uppy_control" in c for c in cmds), "pgrep must not match its own command line")
+
+    def test_nothing_killed_but_the_gait_is_still_running_is_a_failed_stop(self):
+        result, _ = self._stop(pgrep_rc=0)
+        self.assertFalse(result.success)
+
+
+class N5CloseBoundTests(unittest.TestCase):
+    def test_bad_values_fall_back_to_the_default(self):
+        for raw, expected in (("", 30.0), ("abc", 30.0), ("-1", 30.0), ("inf", 30.0), ("nan", 30.0),
+                              ("0", 0.0), ("2.5", 2.5), ("99999", 600.0)):
+            with mock.patch.dict(os.environ, {"OPENPAVE_CLOSE_WAIT_S": raw}):
+                self.assertEqual(body_dispatch_module._close_wait_s(), expected, raw)
+
+    def test_a_hung_stop_does_not_stretch_the_wait(self):
+        adapter = Adapter(hang_stop=True)
+        adapter.capabilities = frozenset({"stop", "estop"})
+        real = adapter.execute
+        adapter.execute = lambda a, p: (adapter.release_stop.wait(10) and None) or real(a, p)
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        t0 = time.monotonic()
+        self.assertFalse(dispatcher.close(wait_s=0.5))
+        adapter.release_stop.set()
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+
+class N6HoldSignalsTests(unittest.TestCase):
+    def test_signals_stay_ignored_after_a_run_that_gave_up(self):
+        old = {s: _signal.getsignal(s) for s in (_signal.SIGINT, _signal.SIGTERM, _signal.SIGHUP)}
+
+        async def gave_up():
+            shutdown_module.hold_signals()
+
+        try:
+            with mock.patch.object(shutdown_module, "_HOLD_SIGNALS", False):
+                shutdown_module.run_with_graceful_shutdown(gave_up())
+                self.assertEqual(_signal.getsignal(_signal.SIGTERM), _signal.SIG_IGN)
+        finally:
+            for sig, handler in old.items():
+                _signal.signal(sig, handler)
+
+    def test_signals_are_restored_after_a_normal_run(self):
+        async def fine():
+            return None
+
+        before = _signal.getsignal(_signal.SIGTERM)
+        shutdown_module.run_with_graceful_shutdown(fine())
+        self.assertEqual(_signal.getsignal(_signal.SIGTERM), before)
+
+
+class N7LibraryHooksTests(unittest.TestCase):
+    def test_serve_refuses_a_runtime_without_the_hooks_it_relies_on(self):
+        from pave_runtime.seam_backends.dc_seam import DeviceConnectSeam
+
+        modules = Finding1SerialDrainTests()._fake_device_connect({"queue": None})
+        del modules["device_connect_edge"].DeviceRuntime._cmd_subscription
+        with mock.patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(RuntimeError, "_cmd_subscription"):
+                asyncio.run(DeviceConnectSeam().serve(Adapter()))
+
+
+class N8Tests(unittest.TestCase):
+    def test_one_stop_cancels_motion_once_on_arrival_only(self):
+        adapter = Adapter()
+        adapter.release.set()
+        cancels: list = []
+        adapter.cancel_motion = lambda: cancels.append(1)
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        out = _Collector()
+        dispatcher.submit("estop", {}, out.cb("e"))
+        self.assertTrue(out.wait("e"))
+        self.assertEqual(len(cancels), 1, "a stop cancelled motion more than once (it could hit a newer motion)")
+        dispatcher.close(wait_s=0)
+
+    def test_the_first_stop_after_a_failed_start_is_not_a_repeat(self):
+        clock = FakeClock()
+        adapter = Adapter()
+        seen: list = []
+
+        def execute(action, params):
+            seen.append((action, dict(params)))
+            ok = action != "trot"
+            return AdapterActionResult(success=ok, steps=[], error=None if ok else "half-started")
+
+        adapter.execute = execute
+        lease = BodyLease(ttl_s=5.0, clock=clock)
+        guarded_dispatch(adapter, lease, "trot", {})  # fails: an unhealthy guard is armed
+        clock.advance(lease.ttl_s + 0.1)
+        lease.expire_if_due(adapter)
+        self.assertIn(("stop", {}), seen, "the first stop after a failed start was treated as a repeat")
+        clock.advance(RETRY_TTL_S + 0.1)
+        seen.clear()
+        adapter.execute = lambda a, p: (seen.append((a, dict(p))), AdapterActionResult(success=False, steps=[]))[1]
+        lease.arm("trot", {}, ttl_s=RETRY_TTL_S, ok=False, retry=True)
+        clock.advance(RETRY_TTL_S + 0.1)
+        lease.expire_if_due(adapter)
+        self.assertIn(("stop", {"repeat": True}), seen)
+
+    def test_a_remote_client_cannot_mark_its_stop_as_a_repeat(self):
+        adapter = Adapter()
+        seen: list = []
+        real = adapter.execute
+        adapter.execute = lambda a, p: (seen.append((a, dict(p))), real(a, p))[1]
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        out = _Collector()
+        dispatcher.submit("stop", {"repeat": True}, out.cb("s"))
+        self.assertTrue(out.wait("s"))
+        self.assertEqual(seen[0], ("stop", {}))
+        self.assertEqual(asyncio.run(dispatcher.call("stop", {"repeat": True}))["status"], "completed")
+        self.assertEqual(seen[1], ("stop", {}))
+        dispatcher.close(wait_s=0)
+
+    def test_a_motion_queued_at_close_gets_an_answer_not_silence(self):
+        adapter = Adapter()
+        dispatcher = BodyDispatcher(adapter, BodyLease(ttl_s=5.0))
+        out = _Collector()
+        dispatcher.submit("trot", {}, out.cb("first"))
+        self.assertTrue(adapter.in_trot.wait(2))
+        dispatcher.submit("trot", {}, out.cb("queued"))  # waits behind the hung one on the motion worker
+        threading.Timer(0.3, adapter.release.set).start()
+        dispatcher.close(wait_s=1.0)
+        self.assertTrue(out.wait("queued", 3), "a queued motion was cancelled without any reply")
+        self.assertEqual(out.states["queued"]["status"], "preempted")
+        self.assertEqual(adapter.count("trot"), 1, "the queued motion ran")
+
+    def test_every_refusal_after_close_carries_the_request_id(self):
+        dispatcher = BodyDispatcher(Adapter(), BodyLease(ttl_s=5.0))
+        dispatcher.close(wait_s=0)
+        state = asyncio.run(dispatcher.call("trot", {}, request_id="abc"))
+        self.assertEqual((state["status"], state["request_id"]), ("rejected", "abc"))
+
+
+if __name__ == "__main__":
+    unittest.main()

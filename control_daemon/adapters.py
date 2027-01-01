@@ -229,6 +229,8 @@ class PuppyPiAdapter(LocomotionCapabilityMixin):
         self.runner = runner or default_runner
 
     def _run(self, cmd: str) -> int:
+        if self.motion_cancelled():
+            return CANCELLED_RC  # a stop began after this motion started: launch no further command of it
         return self.runner(cmd)
 
     def _step(self, name: str, rc: int) -> dict[str, object]:
@@ -304,11 +306,12 @@ class PuppyPiAdapter(LocomotionCapabilityMixin):
                     "{data: false}",
                 ),
             ),
-            self._step(
+        ]
+        if not self._is_repeat_stop():  # a repeat STOP must not pose the (already stopped) body again
+            steps.append(self._step(
                 "go_home",
                 self._ros2_service_call("/puppy_control/go_home", "std_srvs/srv/Empty", "{}"),
-            ),
-        ]
+            ))
         time.sleep(0.3)
         return self._result(steps)
 
@@ -485,7 +488,18 @@ class PuppyPiLocalAdapter(PuppyPiAdapter):
             f"docker exec {self.exec_container} bash -lc "
             f"\"pkill -9 -f 'puppy_control/lib/puppy_control/puppy_control'\""
         )
-        return self._run(cmd)
+        rc = self._run(cmd)
+        if rc == 1:
+            # pkill finds nothing to kill: either the gait is already dead (an earlier hard-stop worked, so
+            # this repeat has nothing to do) or the name did not match. Only a process check tells them apart.
+            # `[p]uppy...` keeps pgrep from matching its own command line.
+            check = (
+                f"docker exec {self.exec_container} bash -lc "
+                f"\"pgrep -f '[p]uppy_control/lib/puppy_control/puppy_control'\""
+            )
+            if self._run(check) == 1:  # pgrep: no such process -> the gait is not running
+                return 0
+        return rc
 
     def stop(self) -> AdapterActionResult:
         print(f"[{now_iso()}] ACTION=STOP adapter={self.name}")

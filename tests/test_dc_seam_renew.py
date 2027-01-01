@@ -41,6 +41,12 @@ def _fake_device_connect(captured: dict) -> dict:
         async def run(self):
             return None
 
+        async def _cmd_subscription(self):  # hooks dc_seam refuses to serve without
+            return None
+
+        def _track_task(self, task):
+            return task
+
     drivers.DeviceDriver, drivers.rpc = DeviceDriver, rpc
     edge.DeviceRuntime = DeviceRuntime
     dtypes.DeviceIdentity = dtypes.DeviceStatus = lambda **kw: kw

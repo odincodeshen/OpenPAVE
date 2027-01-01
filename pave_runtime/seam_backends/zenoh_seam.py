@@ -18,7 +18,7 @@ import zenoh  # lazy: only imported when the raw_zenoh backend is selected
 
 from pave_runtime.body_dispatch import BodyDispatcher
 from pave_runtime.lease import BodyLease, check_watcher
-from pave_runtime.shutdown import StopUnconfirmed
+from pave_runtime.shutdown import StopUnconfirmed, hold_signals
 
 ACTION_KEY = "openpave/action"        # down: {action, params}
 STATE_KEY = "openpave/action_state"   # up: state dict
@@ -82,6 +82,7 @@ class ZenohSeam:
                 watcher.cancel()
                 session.close()
             if not stopped:
+                hold_signals()  # stay alive (signals ignored) until the late motion call is stopped
                 raise StopUnconfirmed({"status": "failed",
                                        "error": "a motion call was still running when the body shut down"})
 

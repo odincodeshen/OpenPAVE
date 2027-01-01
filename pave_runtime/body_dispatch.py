@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
@@ -30,10 +31,28 @@ from pave_runtime.lease import (
     guarded_dispatch,
 )
 
-# How long close() keeps STOPping a body whose motion call has not returned before it gives up and reports it.
-# (A motion call can legitimately run for minutes on a real adapter; shutdown has to outlast it or say so.)
-CLOSE_WAIT_S = float(os.environ.get("OPENPAVE_CLOSE_WAIT_S", "30") or 30)
+def _close_wait_s() -> float:
+    """Seconds close() keeps STOPping a body whose motion call has not returned (``OPENPAVE_CLOSE_WAIT_S``).
+
+    A motion call can legitimately run for minutes on a real adapter; shutdown has to outlast it or say so.
+    A bad value (empty, garbage, negative, nan, inf) means the default rather than an error or no bound.
+    """
+    try:
+        value = float(os.environ.get("OPENPAVE_CLOSE_WAIT_S", "") or 30.0)
+    except ValueError:
+        return 30.0
+    return min(value, 600.0) if 0 <= value < float("inf") else 30.0
+
+
 CLOSE_REPEAT_S = 1.0
+CLOSE_MIN_ATTEMPT_S = 0.25  # even with no wait left a STOP attempt gets this long before close() reports
+
+
+def _strip_internal(params: dict | None) -> dict | None:
+    """``repeat`` is the body's own marker for a repeated STOP; a remote client cannot set it."""
+    if isinstance(params, dict) and "repeat" in params:
+        return {k: v for k, v in params.items() if k != "repeat"}
+    return params
 
 
 class BodyDispatcher:
@@ -91,6 +110,7 @@ class BodyDispatcher:
                *, request_id: str | None = None) -> None:
         """Fire and forget (callback transports). ``on_state`` receives the reply, on a worker thread."""
         name = _action_name(action)
+        params = _strip_internal(params)
 
         def reply(state: dict) -> None:
             try:
@@ -125,13 +145,14 @@ class BodyDispatcher:
     async def call(self, action: str, params: dict | None, *, request_id: str | None = None) -> dict:
         """Await the reply (RPC transports)."""
         name = _action_name(action)
+        params = _strip_internal(params)
         refused = self._refuse_when_closed(name, action, request_id)
         if refused is not None:
             return refused
         if name == RENEW_ACTION:
             return self._run(action, params, self.lease.stop_epoch(), None, request_id)
         epoch, captured = self._arrive(name)
-        refused = self._refuse_when_closed(name, action)
+        refused = self._refuse_when_closed(name, action, request_id)
         if refused is not None:
             return refused
         try:
@@ -143,41 +164,59 @@ class BodyDispatcher:
             return self._refuse_closed(action, request_id)
 
     # --- shutdown ----------------------------------------------------------------------------
-    def close(self, wait_s: float | None = None) -> bool:
-        """Stop accepting motion, STOP the body now, and keep STOPping until no motion call is running.
+    def _stop_attempt(self, verb: str, repeat: bool, timeout_s: float) -> bool:
+        """One STOP, bounded: returns True only if it completed within ``timeout_s`` (the call itself cannot be
+        interrupted, so it runs on its own thread and is abandoned, still running, when the time is up)."""
+        box: dict = {}
 
-        Blocking: call it off the event loop (``asyncio.to_thread``). Returns True when the body is stopped and
-        no motion call is still running; False when ``wait_s`` ran out first (the caller must report that: a
-        motion call that lands later is still stopped by its own preempt-STOP, but only if the process lives).
-        The caller's own final ``safe_stop`` runs after this.
+        def run() -> None:
+            try:
+                box["state"] = guarded_dispatch(self.adapter, self.lease, verb, {"repeat": True} if repeat else {})
+            except Exception as exc:  # noqa: BLE001
+                print(f"[seam] shutdown STOP raised {type(exc).__name__}: {exc}", flush=True)
+
+        worker = threading.Thread(target=run, name="seam-close-stop", daemon=True)
+        worker.start()
+        worker.join(max(timeout_s, CLOSE_MIN_ATTEMPT_S))
+        state = box.get("state")
+        return bool(state) and state.get("status") in ("completed", "unsupported")
+
+    def close(self, wait_s: float | None = None) -> bool:
+        """Stop accepting motion, STOP the body now, and keep STOPping until it is stopped and no motion call is
+        still running.
+
+        Blocking: call it off the event loop (``asyncio.to_thread``). Returns True when a STOP that BEGAN after
+        the last motion call returned has completed; False when ``wait_s`` ran out first (the caller must report
+        that: a motion call that lands later is still stopped by its own preempt-STOP, but only if the process
+        lives). The caller's own final ``safe_stop`` runs after this.
         """
-        wait_s = CLOSE_WAIT_S if wait_s is None else wait_s
+        wait_s = _close_wait_s() if wait_s is None else wait_s
         self._closed = True
         self.lease.begin_stop()  # a motion that lands from now on preempts itself
         _cancel_motion(self.adapter)
+        # queued jobs are NOT cancelled: a queued stop must still run, and a queued motion answers `preempted`
+        # (the epoch moved) instead of leaving its client in silence
         for pool in (self._motion, self._stop, self._estop):
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=False)
         deadline = time.monotonic() + max(0.0, wait_s)
-        confirmed = False
-        first = True
         # estop takes no lock wait: the first STOP must not sit a second behind the hung motion call
         verb = "estop" if "estop" in getattr(self.adapter, "capabilities", ()) else "stop"
+        first = True
         while True:
-            # the STOP goes out at once, then again every CLOSE_REPEAT_S while a motion call is still running
-            # (it can land a late start after any one STOP)
-            try:
-                state = guarded_dispatch(self.adapter, self.lease, verb, {} if first else {"repeat": True})
-                confirmed = state.get("status") == "completed" or state.get("status") == "unsupported"
-            except Exception as exc:  # noqa: BLE001
-                print(f"[seam] shutdown STOP raised {type(exc).__name__}: {exc}", flush=True)
-                confirmed = False
+            started = time.monotonic()
+            finished0 = self.lease.motions_finished()
+            flying0 = self.lease.motion_in_flight()
+            confirmed = self._stop_attempt(verb, not first, deadline - started)
             first = False
-            if not self.lease.motion_in_flight() and confirmed:
+            # a STOP counts only if no motion call was running or returned while it ran: a call that lands
+            # after a STOP began may have started the body again behind it
+            if (confirmed and not flying0 and not self.lease.motion_in_flight()
+                    and self.lease.motions_finished() == finished0):
                 return True
             if time.monotonic() >= deadline:
                 return False
-            end = min(deadline, time.monotonic() + CLOSE_REPEAT_S)
-            while self.lease.motion_in_flight() and time.monotonic() < end:
-                time.sleep(0.05)
-            if not self.lease.motion_in_flight() and confirmed:
-                return True
+            # next attempt one interval after this one began (never a busy loop, whatever the result); sooner
+            # only when a motion call just returned and needs a fresh STOP behind it
+            wake = min(deadline, started + CLOSE_REPEAT_S)
+            while time.monotonic() < wake and self.lease.motions_finished() == finished0:
+                time.sleep(0.02)

@@ -17,7 +17,7 @@ import types
 
 from pave_runtime.body_dispatch import BodyDispatcher
 from pave_runtime.lease import RENEW_ACTION, BodyLease, check_watcher
-from pave_runtime.shutdown import StopUnconfirmed
+from pave_runtime.shutdown import StopUnconfirmed, hold_signals
 
 _SAFETY_CRITICAL = frozenset({"estop", "stop"})
 _SENSING = frozenset({"get_image"})
@@ -91,6 +91,13 @@ class DeviceConnectSeam:
         watcher = asyncio.ensure_future(
             lease.watch(adapter, emit=lambda e: print("[seam:lease]", json.dumps(e, ensure_ascii=False), flush=True))
         )
+        for hook in ("_cmd_subscription", "_track_task"):
+            if not hasattr(DeviceRuntime, hook):
+                # the estop-overtakes-a-hung-motion fix depends on these library internals (verified against
+                # device-connect-edge 0.2.5): without them commands would silently queue serially again
+                raise RuntimeError(f"device-connect-edge has no DeviceRuntime.{hook}: cannot guarantee that an "
+                                   "estop overtakes a running command; refusing to serve")
+
         class _ConcurrentCommands(DeviceRuntime):
             """The library awaits each command handler inside its subscription's drain loop, so a command that
             hangs (a motion) holds up every command behind it, an estop included. Run each command as its own
@@ -125,6 +132,7 @@ class DeviceConnectSeam:
                 runtime.cancel()
                 await asyncio.gather(watcher, runtime, return_exceptions=True)
             if not stopped:
+                hold_signals()  # stay alive (signals ignored) until the late motion call is stopped
                 raise StopUnconfirmed({"status": "failed",
                                        "error": "a motion call was still running when the body shut down"})
 

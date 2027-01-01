@@ -80,6 +80,20 @@ async def bounded(aw: Any, timeout: float) -> Any:
     return task.result()
 
 
+_HOLD_SIGNALS = False
+
+
+def hold_signals() -> None:
+    """Keep ignoring termination signals after the run ends (until the process exits).
+
+    For a body that gave up waiting on a motion call that is still running: the process must stay alive until
+    that call returns and its own preempt-STOP has run, so a second SIGTERM must not kill it in between.
+    Only SIGKILL (which nothing can stop) ends it sooner.
+    """
+    global _HOLD_SIGNALS
+    _HOLD_SIGNALS = True
+
+
 async def _run(coro: Coroutine[Any, Any, Any]) -> Any:
     loop = asyncio.get_running_loop()
     task = asyncio.ensure_future(coro)
@@ -107,6 +121,12 @@ async def _run(coro: Coroutine[Any, Any, Any]) -> Any:
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)
+        if _HOLD_SIGNALS:
+            for sig in installed:
+                try:
+                    signal.signal(sig, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
 
 
 def run_with_graceful_shutdown(coro: Coroutine[Any, Any, Any]) -> Any:
